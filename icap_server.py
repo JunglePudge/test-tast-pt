@@ -16,6 +16,9 @@ TAG_SIZE = 16
 ISTAG = '"sandbox-decrypt-v1"'
 SERVICE_PATH = "/decrypt"
 SOCKET_TIMEOUT = 30
+# Промежуточный ответ Preview flow (RFC 3507, 4.5).
+# Отправляется ДО чтения остатка тела и ровно в таком виде.
+CONTINUE_RESPONSE = b"ICAP/1.0 100 Continue\r\n\r\n"
 
 
 def load_key():
@@ -79,23 +82,63 @@ def parse_encapsulated(value):
     return offsets
 
 
-def read_chunked_body(f):
+def parse_preview(value):
+    """'Preview: 16' -> 16. Значение обязано быть неотрицательным числом."""
+    text = value.strip()
+    # именно ASCII-цифры: isdigit() пропускает символы, на которых int() падает
+    if not text or any(char not in "0123456789" for char in text):
+        raise IcapError(400, "Bad Request")
+    return int(text)
+
+
+def has_ieof(extensions):
+    """Есть ли среди chunk-extension признак конца encapsulated body."""
+    for extension in extensions.split(b";"):
+        name = extension.split(b"=", 1)[0].strip().lower()
+        if name == b"ieof":
+            return True
+    return False
+
+
+def parse_chunk_line(line):
+    """b'1a; ieof' -> (26, True): размер chunk и наличие ieof."""
+    size_text, _, extensions = line.partition(b";")
+    try:
+        size = int(size_text.strip(), 16)
+    except ValueError:
+        raise IcapError(400, "Bad Request")
+    if size < 0:
+        raise IcapError(400, "Bad Request")
+    return size, has_ieof(extensions)
+
+
+def read_chunked_section(f):
+    """Читать ICAP chunked stream до zero chunk включительно.
+
+    Возвращает (данные, ieof):
+      ieof=True  — encapsulated body передано полностью, продолжения не будет;
+      ieof=False — при наличии Preview это только начальная часть тела.
+    Границы chunk'ов никак не связаны с границами crypto envelope.
+    """
     body = bytearray()
     while True:
-        try:
-            size = int(read_line(f), 16)  # размер chunk
-        except ValueError:
-            raise IcapError(400, "Bad Request")
-        if size < 0:
-            raise IcapError(400, "Bad Request")
+        size, ieof = parse_chunk_line(read_line(f))
         if size == 0:
+            # trailers после zero chunk нам не нужны, но дочитать обязаны
             while read_line(f):
                 pass
-            return bytes(body)
+            return bytes(body), ieof
+        # ieof на ненулевом chunk смысла не имеет — игнорируем
         chunk = f.read(size)
         if len(chunk) != size or f.read(2) != b"\r\n":
             raise IcapError(400, "Bad Request")
         body += chunk
+
+
+def read_chunked_body(f):
+    """Совместимость со старым интерфейсом: только данные chunked-секции."""
+    body, _ = read_chunked_section(f)
+    return body
 
 
 def get_service_path(url):
@@ -107,8 +150,17 @@ def get_service_path(url):
     return rest[slash:] if slash != -1 else "/"
 
 
-def read_request(f):
-    """Разобрать ICAP-запрос и вернуть (HTTP head, HTTP body)."""
+def read_request(f, send_continue=None):
+    """Разобрать ICAP-запрос и вернуть (HTTP head, HTTP body).
+
+    Ограниченный Preview flow (RFC 3507, 4.5):
+      * без заголовка Preview — прежнее поведение, тело читается до zero chunk;
+      * Preview + '0; ieof' — всё тело уже получено, читаем и обрабатываем сразу;
+      * Preview + обычный '0' — тело неполное: отправляем 100 Continue и
+        дочитываем остаток того же chunked stream в том же соединении.
+
+    send_continue — callable, отправляющий промежуточный ответ клиенту.
+    """
     parts = read_line(f).decode("latin-1").split()
     if len(parts) != 3:
         raise IcapError(400, "Bad Request")
@@ -127,13 +179,38 @@ def read_request(f):
     if "req-hdr" in offsets or "req-body" in offsets:
         raise IcapError(400, "Bad Request")
 
-    # head читаем по offset
+    preview = None
+    if "preview" in headers:
+        preview = parse_preview(headers["preview"])
+
+    # head читаем по offset: res-body указывает длину HTTP head и при Preview
     head = f.read(offsets["res-body"])
     if len(head) != offsets["res-body"] or not head.endswith(b"\r\n\r\n"):
         raise IcapError(400, "Bad Request")
     if not head.startswith(b"HTTP/"):
         raise IcapError(400, "Bad Request")
-    return head, read_chunked_body(f)
+
+    body, ieof = read_chunked_section(f)
+
+    if preview is not None and len(body) > preview:
+        # клиент обещал не больше N байт preview
+        raise IcapError(400, "Bad Request")
+
+    if preview is None or ieof:
+        return head, body
+
+    # Preview без ieof: тело неполное. Для AES-GCM нужен весь контейнер,
+    # а для незашифрованного тела нельзя отдавать клиенту обрезанный body.
+    if send_continue is None:
+        raise IcapError(400, "Bad Request")
+    send_continue()
+    logging.info("100 Continue, preview %d байт", len(body))
+    try:
+        rest, _ = read_chunked_section(f)
+    except socket.timeout:
+        # клиент не прислал остаток — отдаём финальную ошибку, а не «висим»
+        raise IcapError(400, "Bad Request")
+    return head, body + rest
 
 
 def decrypt_body(body):
@@ -199,13 +276,15 @@ def discard_rest(conn):
 
 def handle_client(conn):
     conn.settimeout(SOCKET_TIMEOUT)
-    f = conn.makefile("rb")  # буферизация: границы recv не важны
+    # один буферизованный ридер на всё соединение: он же читает и preview,
+    # и продолжение после 100 Continue (пересоздавать нельзя — потеряем буфер)
+    f = conn.makefile("rb")
     try:
         try:
-            head, body = read_request(f)
+            head, body = read_request(f, lambda: conn.sendall(CONTINUE_RESPONSE))
             if body.startswith(MAGIC):
                 body = decrypt_body(body)
-                head = replace_content_length(head, len(body))
+            head = replace_content_length(head, len(body))
             response = build_response(head, body)
             logging.info("200 OK, тело %d байт", len(body))
         except IcapError as error:
@@ -240,7 +319,6 @@ def main():
     parser.add_argument("--host", default=os.getenv("ICAP_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("ICAP_PORT", "1344")))
     args = parser.parse_args()
-
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
